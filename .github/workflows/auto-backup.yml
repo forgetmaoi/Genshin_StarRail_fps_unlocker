@@ -1,0 +1,324 @@
+name: Auto Backup Upstream
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upstream-archive
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: winTEuser/Genshin_StarRail_fps_unlocker
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+
+    steps:
+      - name: Backup upstream releases and assets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import os
+          import json
+          import hashlib
+          import subprocess
+          import tempfile
+          import pathlib
+          import time
+
+          src = os.environ["UPSTREAM"]
+          dst = os.environ["GITHUB_REPOSITORY"]
+          errors = []
+
+          def gh(*args, output=None):
+              result = subprocess.run(
+                  ["gh", *args],
+                  stdout=output if output else subprocess.PIPE,
+                  check=True
+              )
+              if output is None:
+                  return result.stdout.decode()
+
+          def api(path):
+              return json.loads(gh("api", path))
+
+          def pages(path):
+              return json.loads(
+                  gh("api", "--paginate", "--slurp", path)
+              )
+
+          def sha256(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024*1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def upload(tag, path, existing):
+              name = path.name
+
+              if name in existing:
+                  print("Already backed up:", name, flush=True)
+                  return
+
+              print("Uploading:", name, flush=True)
+
+              gh(
+                  "release", "upload", tag,
+                  str(path), "--repo", dst
+              )
+
+              existing.add(name)
+              time.sleep(1)
+
+          releases = [
+              r
+              for page in pages(
+                  f"repos/{src}/releases?per_page=100"
+              )
+              for r in page
+              if not r["draft"]
+          ]
+
+          saved = {
+              r["tag_name"]: r
+              for page in pages(
+                  f"repos/{dst}/releases?per_page=100"
+              )
+              for r in page
+          }
+
+          print("Upstream releases:", len(releases), flush=True)
+
+          for r in reversed(releases):
+              original = r["tag_name"]
+              tag = f"backup-release-{r['id']}"
+
+              print("Processing:", original, flush=True)
+
+              try:
+                  with tempfile.TemporaryDirectory() as tmp:
+                      folder = pathlib.Path(tmp)
+
+                      if tag not in saved:
+                          notes = folder / "notes.md"
+                          notes.write_text(
+                              f"Original repository: {src}\n\n"
+                              f"Original version: {original}\n\n"
+                              f"Published: {r['published_at']}\n\n"
+                              f"Original URL: {r['html_url']}\n\n"
+                              "---\n\n"
+                              + (r["body"] or ""),
+                              encoding="utf-8"
+                          )
+
+                          gh(
+                              "release", "create", tag,
+                              "--repo", dst,
+                              "--title",
+                              "[Backup] " + (r["name"] or original),
+                              "--notes-file", str(notes),
+                              "--latest=false"
+                          )
+
+                          saved[tag] = api(
+                              f"repos/{dst}/releases/tags/{tag}"
+                          )
+
+                          time.sleep(2)
+
+                      rid = saved[tag]["id"]
+
+                      existing = {
+                          a["name"]
+                          for page in pages(
+                              f"repos/{dst}/releases/{rid}"
+                              "/assets?per_page=100"
+                          )
+                          for a in page
+                          if a["state"] == "uploaded"
+                      }
+
+                      metadata = json.dumps(
+                          {
+                              "id": r["id"],
+                              "name": r["name"],
+                              "tag": original,
+                              "body": r["body"],
+                              "published_at": r["published_at"],
+                              "prerelease": r["prerelease"],
+                              "url": r["html_url"]
+                          },
+                          ensure_ascii=False,
+                          indent=2
+                      )
+
+                      fingerprint = hashlib.sha256(
+                          metadata.encode()
+                      ).hexdigest()[:16]
+
+                      meta = folder / f"release-{fingerprint}.json"
+                      meta.write_text(metadata, encoding="utf-8")
+                      upload(tag, meta, existing)
+
+                      assets = [
+                          a
+                          for page in pages(
+                              f"repos/{src}/releases/{r['id']}"
+                              "/assets?per_page=100"
+                          )
+                          for a in page
+                          if a["state"] == "uploaded"
+                      ]
+
+                      for asset in assets:
+                          try:
+                              import re
+
+                              safe = re.sub(
+                                  r"[^A-Za-z0-9._-]",
+                                  "_", asset["name"]
+                              )[-140:]
+
+                              filename = f"{asset['id']}-{safe}"
+
+                              if filename in existing:
+                                  continue
+
+                              file = folder / filename
+
+                              with open(file, "wb") as out:
+                                  gh(
+                                      "api",
+                                      "-H",
+                                      "Accept: application/octet-stream",
+                                      f"repos/{src}/releases/assets/"
+                                      f"{asset['id']}",
+                                      output=out
+                                  )
+
+                              if file.stat().st_size != asset["size"]:
+                                  raise ValueError(
+                                      "File size mismatch"
+                                  )
+
+                              digest = asset.get("digest") or ""
+
+                              if digest.startswith("sha256:"):
+                                  if sha256(file) != digest[7:]:
+                                      raise ValueError(
+                                          "SHA256 mismatch"
+                                      )
+
+                              upload(tag, file, existing)
+                              file.unlink()
+
+                          except Exception as e:
+                              print("Asset failed:", e, flush=True)
+                              errors.append(str(e))
+
+                      try:
+                          from urllib.parse import quote
+
+                          ref = quote("refs/tags/" + original, safe="")
+
+                          commit = api(
+                              f"repos/{src}/commits/{ref}"
+                          )["sha"]
+
+                          source = folder / f"source-{commit}.zip"
+
+                          if source.name not in existing:
+                              with open(source, "wb") as out:
+                                  gh(
+                                      "api",
+                                      f"repos/{src}/zipball/{commit}",
+                                      output=out
+                                  )
+
+                              upload(tag, source, existing)
+
+                      except Exception as e:
+                          print("Source failed:", e, flush=True)
+                          errors.append(str(e))
+
+              except Exception as e:
+                  print("Release failed:", e, flush=True)
+                  errors.append(str(e))
+
+          if errors:
+              raise SystemExit(
+                  f"{len(errors)} backup operations failed"
+              )
+
+          print("Release backup completed.")
+          PY
+
+      - name: Backup all branches and tags
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/git-backup"
+          cd "$RUNNER_TEMP/git-backup"
+
+          git init --bare source.git
+
+          git -C source.git fetch \
+            "https://github.com/${UPSTREAM}.git" \
+            '+refs/heads/*:refs/heads/*' \
+            '+refs/tags/*:refs/tags/*'
+
+          git -C source.git for-each-ref \
+            --format='%(objectname) %(refname)' \
+            refs/heads refs/tags \
+            | LC_ALL=C sort > refs.txt
+
+          HASH=$(sha256sum refs.txt | cut -d' ' -f1)
+          TAG="backup-git-${HASH}"
+
+          if ! gh release view "$TAG" \
+            --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1
+          then
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Git Backup $(date -u +%Y-%m-%d_%H-%M)" \
+              --notes "Full Git history backup of ${UPSTREAM}" \
+              --prerelease \
+              --latest=false
+          fi
+
+          ASSETS=$(gh release view "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[].name')
+
+          if ! grep -Fxq 'refs.txt' <<< "$ASSETS"
+          then
+            gh release upload "$TAG" refs.txt \
+              --repo "$GITHUB_REPOSITORY"
+          fi
+
+          if ! grep -Fxq 'repository.bundle' <<< "$ASSETS"
+          then
+            git -C source.git bundle create \
+              ../repository.bundle --all
+
+            git -C source.git bundle verify \
+              ../repository.bundle
+
+            gh release upload "$TAG" repository.bundle \
+              --repo "$GITHUB_REPOSITORY"
+          else
+            echo "No new Git changes."
+          fi
